@@ -51,7 +51,7 @@ try:
         QLabel, QPushButton, QComboBox, QTableWidget, QTableWidgetItem,
         QTabWidget, QTextEdit, QProgressBar, QGroupBox, QGridLayout,
         QSplitter, QHeaderView, QMessageBox, QFileDialog, QCheckBox,
-        QSpinBox, QSlider, QDialog, QLineEdit, QFormLayout, QFrame,
+        QSlider, QDialog, QLineEdit, QFormLayout, QFrame,
         QStatusBar, QMenuBar, QMenu, QAction, QToolBar, QProgressDialog,
         QSystemTrayIcon
     )
@@ -108,6 +108,8 @@ REQUIRED_TOOLS = {
     "dnsmasq": "dnsmasq",
     "iwconfig": "wireless-tools",
 }
+
+DEFAULT_SCAN_SECONDS = 15
 
 PYTHON_APT_PACKAGES = {
     "PyQt5": "python3-pyqt5",
@@ -465,6 +467,28 @@ def get_physical_interfaces() -> List[str]:
     return interfaces
 
 
+def get_wireless_mode(interface: str) -> str:
+    rc, out, _ = run_command(["iwconfig", interface], timeout=5)
+    if rc != 0:
+        return ""
+    match = re.search(r"Mode:([A-Za-z]+)", out)
+    return match.group(1).lower() if match else ""
+
+
+def is_monitor_interface(interface: str) -> bool:
+    return interface.endswith("mon") or get_wireless_mode(interface) == "monitor"
+
+
+def parse_airmon_monitor_interface(output: str, fallback: str) -> str:
+    candidates = []
+    for line in output.splitlines():
+        for token in re.split(r"[\s()]+", line):
+            token = token.strip()
+            if token and re.fullmatch(r"[\w.-]+mon", token):
+                candidates.append(token)
+    return candidates[-1] if candidates else fallback
+
+
 # ─── Worker Threads ─────────────────────────────────────────────────────────
 
 class ScanWorker(QThread):
@@ -473,7 +497,7 @@ class ScanWorker(QThread):
     progress = pyqtSignal(str)
     error = pyqtSignal(str)
 
-    def __init__(self, interface: str, scan_time: int = 15):
+    def __init__(self, interface: str, scan_time: int = DEFAULT_SCAN_SECONDS):
         super().__init__()
         self.interface = interface
         self.scan_time = scan_time
@@ -483,50 +507,57 @@ class ScanWorker(QThread):
         self._stop = True
 
     def run(self):
-        self.progress.emit(f"Scanning networks on {self.interface} ({self.scan_time}s)...")
+        self.progress.emit(f"Scanning networks on {self.interface}...")
 
-        # Enable monitor mode
-        rc, out, err = run_command(["airmon-ng", "check", "kill"], timeout=10)
-        rc, out, err = run_command(["airmon-ng", "start", self.interface], timeout=15)
-        if rc != 0:
-            self.error.emit(f"Failed to start monitor mode: {err}")
-            return
+        created_monitor = False
+        mon_iface = self.interface
 
-        mon_iface = None
-        for line in out.splitlines():
-            if "monitor mode" in line or "enabled" in line:
-                parts = line.split()
-                for p in parts:
-                    if "mon" in p:
-                        mon_iface = p.strip().rstrip(")")
-                        break
-        if not mon_iface:
-            mon_iface = f"{self.interface}mon"
+        if is_monitor_interface(self.interface):
+            self.progress.emit(f"Using existing monitor interface {self.interface}")
+        else:
+            self.progress.emit(f"Starting monitor mode on {self.interface}")
+            run_command(["airmon-ng", "check", "kill"], timeout=10)
+            rc, out, err = run_command(["airmon-ng", "start", self.interface], timeout=15)
+            if rc != 0:
+                details = (err or out or "airmon-ng did not return details").strip()
+                self.error.emit(f"Failed to start monitor mode on {self.interface}: {details}")
+                return
+            mon_iface = parse_airmon_monitor_interface(out, f"{self.interface}mon")
+            created_monitor = True
 
         self.progress.emit(f"Monitor mode on {mon_iface}")
 
         # Run airodump
         output_file = f"/tmp/wifi_scan_{int(time.time())}"
         cmd = [
-            "airodump-ng", "--band", "abg",
+            "airodump-ng",
             "--write", output_file, "--output-format", "csv",
             "--update", "1", mon_iface
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
+        except FileNotFoundError:
+            self.error.emit("airodump-ng not found. Install aircrack-ng and try again.")
+            return
+        except Exception as e:
+            self.error.emit(f"Could not start airodump-ng: {e}")
+            return
 
         # Progress during scan
         for i in range(self.scan_time):
             if self._stop:
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                 proc.wait()
-                run_command(["airmon-ng", "stop", mon_iface], timeout=10)
-                run_command(["systemctl", "restart", "NetworkManager"], timeout=10)
+                if created_monitor:
+                    run_command(["airmon-ng", "stop", mon_iface], timeout=10)
+                    run_command(["systemctl", "restart", "NetworkManager"], timeout=10)
                 return
             self.progress.emit(f"Scanning... {i+1}/{self.scan_time}s")
             time.sleep(1)
 
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        proc.wait()
+        if proc.poll() is None:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            proc.wait()
 
         # Parse results
         csv_file = f"{output_file}-01.csv"
@@ -569,20 +600,17 @@ class ScanWorker(QThread):
                                 signal=signal_val, encryption=enc, wps=wps
                             ))
 
-            # Cleanup
-            try:
-                os.remove(csv_file)
-            except:
-                pass
-            for f in Path("/tmp").glob(f"wifi_scan_*"):
+            # Cleanup only files from this scan run.
+            for f in Path("/tmp").glob(f"{Path(output_file).name}-*"):
                 try:
                     f.unlink()
-                except:
+                except OSError:
                     pass
 
         # Disable monitor mode
-        run_command(["airmon-ng", "stop", mon_iface], timeout=10)
-        run_command(["systemctl", "restart", "NetworkManager"], timeout=10)
+        if created_monitor:
+            run_command(["airmon-ng", "stop", mon_iface], timeout=10)
+            run_command(["systemctl", "restart", "NetworkManager"], timeout=10)
 
         # Sort by signal
         aps.sort(key=lambda ap: ap.signal, reverse=True)
@@ -1176,33 +1204,33 @@ class WiFiAuditGUI(QMainWindow):
         # Apply dark theme styling
         self.setStyleSheet("""
             QMainWindow {
-                background-color: #1a1a2e;
+                background-color: #0f1115;
             }
             QWidget {
-                background-color: #1a1a2e;
-                color: #e0e0e0;
+                background-color: #0f1115;
+                color: #e8edf2;
                 font-family: 'Segoe UI', 'Ubuntu', 'Arial', sans-serif;
             }
             QGroupBox {
                 font-size: 13px;
                 font-weight: bold;
-                border: 2px solid #0f3460;
+                border: 1px solid #2e3846;
                 border-radius: 8px;
                 margin-top: 12px;
                 padding: 15px 10px 10px 10px;
-                background-color: #16213e;
+                background-color: #171b22;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
                 subcontrol-position: top left;
                 padding: 4px 12px;
-                background-color: #0f3460;
+                background-color: #202631;
                 border-radius: 4px;
-                color: #e94560;
+                color: #5eead4;
             }
             QPushButton {
-                background-color: #0f3460;
-                color: white;
+                background-color: #202631;
+                color: #e8edf2;
                 border: none;
                 border-radius: 6px;
                 padding: 8px 18px;
@@ -1211,61 +1239,62 @@ class WiFiAuditGUI(QMainWindow):
                 min-height: 30px;
             }
             QPushButton:hover {
-                background-color: #1a4a7a;
-                border: 1px solid #e94560;
+                background-color: #293241;
+                border: 1px solid #2dd4bf;
             }
             QPushButton:pressed {
-                background-color: #0a2640;
+                background-color: #111827;
             }
             QPushButton:disabled {
-                background-color: #2a2a3e;
-                color: #666;
+                background-color: #242832;
+                color: #6b7280;
             }
             QPushButton#dangerBtn {
-                background-color: #e94560;
+                background-color: #ef4444;
             }
             QPushButton#dangerBtn:hover {
-                background-color: #ff6b81;
+                background-color: #f87171;
             }
             QPushButton#successBtn {
-                background-color: #28a745;
+                background-color: #0f9f8f;
             }
             QPushButton#successBtn:hover {
-                background-color: #34ce57;
+                background-color: #14b8a6;
             }
             QTableWidget {
-                background-color: #16213e;
-                alternate-background-color: #1a2a4e;
-                gridline-color: #0f3460;
-                border: 1px solid #0f3460;
+                background-color: #171b22;
+                alternate-background-color: #1d2430;
+                gridline-color: #2e3846;
+                border: 1px solid #2e3846;
                 border-radius: 6px;
                 font-size: 11px;
-                selection-background-color: #e94560;
+                selection-background-color: #0f766e;
+                selection-color: #ffffff;
             }
             QTableWidget::item {
                 padding: 6px;
             }
             QHeaderView::section {
-                background-color: #0f3460;
-                color: #e94560;
+                background-color: #202631;
+                color: #5eead4;
                 font-weight: bold;
                 padding: 8px;
-                border: 1px solid #1a1a2e;
+                border: 1px solid #0f1115;
                 font-size: 11px;
             }
             QTextEdit, QPlainTextEdit {
-                background-color: #0d1117;
-                color: #c9d1d9;
-                border: 1px solid #0f3460;
+                background-color: #0b0f14;
+                color: #cbd5e1;
+                border: 1px solid #2e3846;
                 border-radius: 6px;
                 font-family: 'Courier New', monospace;
                 font-size: 11px;
                 padding: 8px;
             }
             QComboBox {
-                background-color: #16213e;
-                color: #e0e0e0;
-                border: 1px solid #0f3460;
+                background-color: #171b22;
+                color: #e8edf2;
+                border: 1px solid #2e3846;
                 border-radius: 6px;
                 padding: 6px 12px;
                 font-size: 12px;
@@ -1275,14 +1304,14 @@ class WiFiAuditGUI(QMainWindow):
                 border: none;
             }
             QComboBox QAbstractItemView {
-                background-color: #16213e;
-                color: #e0e0e0;
-                selection-background-color: #e94560;
+                background-color: #171b22;
+                color: #e8edf2;
+                selection-background-color: #0f766e;
             }
             QSpinBox, QLineEdit {
-                background-color: #16213e;
-                color: #e0e0e0;
-                border: 1px solid #0f3460;
+                background-color: #171b22;
+                color: #e8edf2;
+                border: 1px solid #2e3846;
                 border-radius: 6px;
                 padding: 6px;
                 font-size: 12px;
@@ -1296,50 +1325,50 @@ class WiFiAuditGUI(QMainWindow):
                 width: 18px;
                 height: 18px;
                 border-radius: 3px;
-                border: 1px solid #0f3460;
-                background-color: #16213e;
+                border: 1px solid #2e3846;
+                background-color: #171b22;
             }
             QCheckBox::indicator:checked {
-                background-color: #e94560;
-                border: 1px solid #e94560;
+                background-color: #2dd4bf;
+                border: 1px solid #2dd4bf;
             }
             QProgressBar {
-                border: 1px solid #0f3460;
+                border: 1px solid #2e3846;
                 border-radius: 6px;
                 text-align: center;
                 font-size: 11px;
                 color: white;
-                background-color: #16213e;
+                background-color: #171b22;
                 height: 22px;
             }
             QProgressBar::chunk {
-                background-color: #e94560;
+                background-color: #2dd4bf;
                 border-radius: 5px;
             }
             QTabWidget::pane {
-                border: 1px solid #0f3460;
+                border: 1px solid #2e3846;
                 border-radius: 6px;
-                background-color: #1a1a2e;
+                background-color: #0f1115;
             }
             QTabBar::tab {
-                background-color: #16213e;
-                color: #888;
+                background-color: #171b22;
+                color: #9aa4b2;
                 padding: 10px 22px;
                 font-size: 12px;
                 font-weight: bold;
-                border: 1px solid #0f3460;
+                border: 1px solid #2e3846;
                 border-bottom: none;
                 border-top-left-radius: 6px;
                 border-top-right-radius: 6px;
                 margin-right: 2px;
             }
             QTabBar::tab:selected {
-                background-color: #1a1a2e;
-                color: #e94560;
-                border-bottom: 2px solid #e94560;
+                background-color: #0f1115;
+                color: #5eead4;
+                border-bottom: 2px solid #2dd4bf;
             }
             QTabBar::tab:hover {
-                color: #e0e0e0;
+                color: #e8edf2;
             }
             QLabel {
                 font-size: 12px;
@@ -1347,47 +1376,47 @@ class WiFiAuditGUI(QMainWindow):
             QLabel#titleLabel {
                 font-size: 22px;
                 font-weight: bold;
-                color: #e94560;
+                color: #5eead4;
                 padding: 10px;
             }
             QLabel#subtitleLabel {
                 font-size: 13px;
-                color: #888;
+                color: #9aa4b2;
                 padding: 0px 10px 10px 10px;
             }
             QLabel#statsLabel {
                 font-size: 24px;
                 font-weight: bold;
-                color: #e94560;
+                color: #5eead4;
             }
             QLabel#statsDesc {
                 font-size: 11px;
-                color: #aaa;
+                color: #9aa4b2;
             }
             QFrame {
-                border: 1px solid #0f3460;
+                border: 1px solid #2e3846;
                 border-radius: 8px;
             }
             QFrame#statCard {
-                background-color: #16213e;
-                border: 1px solid #0f3460;
+                background-color: #171b22;
+                border: 1px solid #2e3846;
                 border-radius: 8px;
                 padding: 10px;
             }
             QSlider::groove:horizontal {
                 height: 6px;
-                background: #16213e;
+                background: #171b22;
                 border-radius: 3px;
             }
             QSlider::handle:horizontal {
-                background: #e94560;
+                background: #2dd4bf;
                 border-radius: 8px;
                 width: 16px;
                 height: 16px;
                 margin: -5px 0;
             }
             QSlider::sub-page:horizontal {
-                background: #e94560;
+                background: #2dd4bf;
                 border-radius: 3px;
             }
         """)
@@ -1401,7 +1430,10 @@ class WiFiAuditGUI(QMainWindow):
 
         # ─── Header ─────────────────────────────────────────────────────
         header = QWidget()
-        header.setStyleSheet("background-color: #16213e; border-radius: 10px; padding: 5px;")
+        header.setStyleSheet(
+            "background-color: #171b22; border: 1px solid #2e3846; "
+            "border-radius: 10px; padding: 5px;"
+        )
         header_layout = QHBoxLayout(header)
 
         title_widget = QWidget()
@@ -1420,11 +1452,11 @@ class WiFiAuditGUI(QMainWindow):
         # Status indicator
         self.status_indicator = QLabel("●")
         self.status_indicator.setStyleSheet("""
-            font-size: 28px; color: #666; padding: 5px 15px;
+            font-size: 28px; color: #6b7280; padding: 5px 15px;
         """)
         self.status_label = QLabel("INACTIVE")
         self.status_label.setStyleSheet("""
-            font-size: 13px; font-weight: bold; color: #666; padding: 5px;
+            font-size: 13px; font-weight: bold; color: #6b7280; padding: 5px;
         """)
         status_widget = QWidget()
         status_layout = QHBoxLayout(status_widget)
@@ -1442,11 +1474,13 @@ class WiFiAuditGUI(QMainWindow):
         # Interface selection
         controls_layout.addWidget(QLabel("Interface:"))
         self.interface_combo = QComboBox()
-        self.interface_combo.setMinimumWidth(120)
+        self.interface_combo.setMinimumWidth(160)
+        self.interface_combo.setToolTip("Select wlan0mon if it is already in monitor mode.")
         controls_layout.addWidget(self.interface_combo)
 
         self.refresh_iface_btn = QPushButton("🔄")
         self.refresh_iface_btn.setMaximumWidth(36)
+        self.refresh_iface_btn.setToolTip("Refresh wireless interfaces")
         self.refresh_iface_btn.clicked.connect(self.refresh_interfaces)
         controls_layout.addWidget(self.refresh_iface_btn)
 
@@ -1454,21 +1488,14 @@ class WiFiAuditGUI(QMainWindow):
         controls_layout.addWidget(QLabel("Wordlist:"))
         self.wordlist_btn = QPushButton("Browse...")
         self.wordlist_btn.clicked.connect(self.select_wordlist)
-        self.wordlist_btn.setStyleSheet("background-color: #28a745;")
+        self.wordlist_btn.setStyleSheet("background-color: #16a34a;")
         controls_layout.addWidget(self.wordlist_btn)
 
         self.wordlist_label = QLabel("None selected")
-        self.wordlist_label.setStyleSheet("color: #888; font-size: 11px;")
+        self.wordlist_label.setStyleSheet("color: #9aa4b2; font-size: 11px;")
         controls_layout.addWidget(self.wordlist_label)
 
         controls_layout.addStretch()
-
-        # Scan duration
-        controls_layout.addWidget(QLabel("Scan (s):"))
-        self.scan_duration = QSpinBox()
-        self.scan_duration.setRange(5, 60)
-        self.scan_duration.setValue(15)
-        controls_layout.addWidget(self.scan_duration)
 
         main_layout.addWidget(controls)
 
@@ -1485,9 +1512,10 @@ class WiFiAuditGUI(QMainWindow):
         self.scan_btn = QPushButton("📡 SCAN NETWORKS")
         self.scan_btn.setObjectName("successBtn")
         self.scan_btn.setMinimumHeight(40)
+        self.scan_btn.setToolTip("Scan nearby WiFi access points with airodump-ng")
         self.scan_btn.setStyleSheet("""
             QPushButton {
-                background-color: #28a745;
+                background-color: #0f9f8f;
                 color: white;
                 font-size: 14px;
                 font-weight: bold;
@@ -1495,7 +1523,14 @@ class WiFiAuditGUI(QMainWindow):
                 padding: 10px 20px;
             }
             QPushButton:hover {
-                background-color: #34ce57;
+                background-color: #14b8a6;
+            }
+            QPushButton:pressed {
+                background-color: #0f766e;
+            }
+            QPushButton:disabled {
+                background-color: #242832;
+                color: #6b7280;
             }
         """)
         self.scan_btn.clicked.connect(self.start_scan)
@@ -1532,13 +1567,13 @@ class WiFiAuditGUI(QMainWindow):
         stats_layout = QHBoxLayout(stats_bar)
         stats_layout.setSpacing(15)
         self.stats_total = QLabel("Found: 0")
-        self.stats_total.setStyleSheet("font-size: 12px; color: #aaa; font-weight: bold;")
+        self.stats_total.setStyleSheet("font-size: 12px; color: #9aa4b2; font-weight: bold;")
         self.stats_critical = QLabel("Critical: 0")
-        self.stats_critical.setStyleSheet("font-size: 12px; color: #e94560; font-weight: bold;")
+        self.stats_critical.setStyleSheet("font-size: 12px; color: #f43f5e; font-weight: bold;")
         self.stats_high = QLabel("High: 0")
-        self.stats_high.setStyleSheet("font-size: 12px; color: #ff6b35; font-weight: bold;")
+        self.stats_high.setStyleSheet("font-size: 12px; color: #f97316; font-weight: bold;")
         self.stats_cracked = QLabel("Cracked: 0")
-        self.stats_cracked.setStyleSheet("font-size: 12px; color: #28a745; font-weight: bold;")
+        self.stats_cracked.setStyleSheet("font-size: 12px; color: #22c55e; font-weight: bold;")
         stats_layout.addWidget(self.stats_total)
         stats_layout.addWidget(self.stats_critical)
         stats_layout.addWidget(self.stats_high)
@@ -1567,8 +1602,8 @@ class WiFiAuditGUI(QMainWindow):
 
         self.ai_recommendation = QLabel("Select a target network to see AI-powered attack recommendations")
         self.ai_recommendation.setStyleSheet("""
-            font-size: 13px; color: #aaa; padding: 15px;
-            background-color: #0d1117; border-radius: 6px;
+            font-size: 13px; color: #aeb8c5; padding: 15px;
+            background-color: #0b0f14; border: 1px solid #2e3846; border-radius: 6px;
         """)
         self.ai_recommendation.setWordWrap(True)
         self.ai_recommendation.setMinimumHeight(100)
@@ -1603,7 +1638,7 @@ class WiFiAuditGUI(QMainWindow):
         for i, (text, name) in enumerate(labels):
             row, col = divmod(i, 2)
             lbl = QLabel(text)
-            lbl.setStyleSheet("font-weight: bold; color: #aaa;")
+            lbl.setStyleSheet("font-weight: bold; color: #9aa4b2;")
             details_layout.addWidget(lbl, row, col*2)
             val = QLabel("—")
             val.setObjectName(name)
@@ -1650,11 +1685,11 @@ class WiFiAuditGUI(QMainWindow):
         self.log_output = QTextEdit()
         self.log_output.setReadOnly(True)
         self.log_output.setStyleSheet("""
-            background-color: #0d1117;
-            color: #c9d1d9;
+            background-color: #0b0f14;
+            color: #cbd5e1;
             font-family: 'Courier New', monospace;
             font-size: 11px;
-            border: 1px solid #0f3460;
+            border: 1px solid #2e3846;
             border-radius: 6px;
         """)
         log_layout.addWidget(self.log_output)
@@ -1688,7 +1723,7 @@ class WiFiAuditGUI(QMainWindow):
             "detailed findings, and remediation recommendations."
         )
         report_instructions.setWordWrap(True)
-        report_instructions.setStyleSheet("padding: 10px; font-size: 12px; color: #aaa;")
+        report_instructions.setStyleSheet("padding: 10px; font-size: 12px; color: #9aa4b2;")
         report_layout.addWidget(report_instructions)
 
         report_btn_layout = QHBoxLayout()
@@ -1717,10 +1752,10 @@ class WiFiAuditGUI(QMainWindow):
         # ─── Menu Bar ───────────────────────────────────────────────────
         menubar = self.menuBar()
         menubar.setStyleSheet("""
-            QMenuBar { background-color: #16213e; color: #e0e0e0; padding: 2px; }
-            QMenuBar::item:selected { background-color: #e94560; }
-            QMenu { background-color: #16213e; color: #e0e0e0; border: 1px solid #0f3460; }
-            QMenu::item:selected { background-color: #e94560; }
+            QMenuBar { background-color: #171b22; color: #e8edf2; padding: 2px; }
+            QMenuBar::item:selected { background-color: #0f766e; }
+            QMenu { background-color: #171b22; color: #e8edf2; border: 1px solid #2e3846; }
+            QMenu::item:selected { background-color: #0f766e; }
         """)
 
         file_menu = menubar.addMenu("&File")
@@ -1749,7 +1784,7 @@ class WiFiAuditGUI(QMainWindow):
 
         # Status bar
         self.statusBar().setStyleSheet("""
-            background-color: #16213e; color: #888; padding: 4px;
+            background-color: #171b22; color: #9aa4b2; padding: 4px;
             font-size: 11px;
         """)
 
@@ -1767,6 +1802,7 @@ class WiFiAuditGUI(QMainWindow):
         self.interface_combo.clear()
         ifaces = get_physical_interfaces()
         if ifaces:
+            ifaces = sorted(set(ifaces), key=lambda iface: (not is_monitor_interface(iface), iface))
             self.interface_combo.addItems(ifaces)
             self.interface_combo.setCurrentIndex(0)
         else:
@@ -1782,7 +1818,7 @@ class WiFiAuditGUI(QMainWindow):
         if path:
             self.wordlist_path = path
             self.wordlist_label.setText(os.path.basename(path))
-            self.wordlist_label.setStyleSheet("color: #28a745; font-size: 11px;")
+            self.wordlist_label.setStyleSheet("color: #22c55e; font-size: 11px;")
             self.log(f"Wordlist selected: {path}")
 
     def check_deps(self):
@@ -1855,16 +1891,16 @@ class WiFiAuditGUI(QMainWindow):
         """Add message to the live log tab."""
         timestamp = datetime.now().strftime("%H:%M:%S")
         colors = {
-            "INFO": "#c9d1d9",
-            "WARN": "#ffa500",
-            "ERROR": "#e94560",
-            "SUCCESS": "#28a745",
-            "AI": "#6f42c1"
+            "INFO": "#cbd5e1",
+            "WARN": "#f59e0b",
+            "ERROR": "#f43f5e",
+            "SUCCESS": "#22c55e",
+            "AI": "#2dd4bf"
         }
-        color = colors.get(level, "#c9d1d9")
+        color = colors.get(level, "#cbd5e1")
         icon = {"INFO": "ℹ", "WARN": "⚠", "ERROR": "✗", "SUCCESS": "✓", "AI": "🧠"}.get(level, " ")
 
-        formatted = f'<span style="color: #666;">[{timestamp}]</span> ' \
+        formatted = f'<span style="color: #6b7280;">[{timestamp}]</span> ' \
                     f'<span style="color: {color};">{icon} [{level}] {message}</span><br>'
         self.log_output.insertHtml(formatted)
         # Auto-scroll
@@ -1872,7 +1908,7 @@ class WiFiAuditGUI(QMainWindow):
         cursor.movePosition(QTextCursor.End)
         self.log_output.setTextCursor(cursor)
 
-    def set_status(self, status: str, color: str = "#666"):
+    def set_status(self, status: str, color: str = "#6b7280"):
         """Update the status indicator."""
         self.status_indicator.setStyleSheet(f"font-size: 28px; color: {color}; padding: 5px 15px;")
         self.status_label.setText(status)
@@ -1888,17 +1924,17 @@ class WiFiAuditGUI(QMainWindow):
             return
 
         self.interface_name = iface
-        scan_time = self.scan_duration.value()
+        scan_time = DEFAULT_SCAN_SECONDS
 
         self.aps = []
         self.refresh_table()
         self.scan_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
-        self.set_status("SCANNING", "#ffc107")
+        self.set_status("SCANNING", "#f59e0b")
 
-        self.log(f"Starting scan on {iface} ({scan_time}s)...")
+        self.log(f"Starting scan on {iface}...")
         self.scan_worker = ScanWorker(iface, scan_time)
-        self.scan_worker.progress.connect(lambda msg: self.set_status(msg, "#ffc107"))
+        self.scan_worker.progress.connect(lambda msg: self.set_status(msg, "#f59e0b"))
         self.scan_worker.finished.connect(self.on_scan_finished)
         self.scan_worker.error.connect(self.on_scan_error)
         self.scan_worker.start()
@@ -1912,11 +1948,11 @@ class WiFiAuditGUI(QMainWindow):
         self.stop_btn.setEnabled(False)
 
         if not aps:
-            self.set_status("NO NETWORKS FOUND", "#e94560")
-            self.log("No networks found. Try increasing scan duration.", "WARN")
+            self.set_status("NO NETWORKS FOUND", "#f43f5e")
+            self.log("No networks found. Check monitor mode, permissions, rfkill, and adapter channel support.", "WARN")
             return
 
-        self.set_status(f"FOUND {len(aps)} NETWORKS", "#28a745")
+        self.set_status(f"FOUND {len(aps)} NETWORKS", "#22c55e")
         self.log(f"Scan complete. Found {len(aps)} networks.", "SUCCESS")
         self.generate_pdf_btn.setEnabled(True)
 
@@ -1930,7 +1966,7 @@ class WiFiAuditGUI(QMainWindow):
         """Handle scan error."""
         self.scan_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.set_status("ERROR", "#e94560")
+        self.set_status("ERROR", "#f43f5e")
         self.log(f"Scan error: {error_msg}", "ERROR")
         QMessageBox.critical(self, "Scan Error", error_msg)
 
@@ -1948,7 +1984,7 @@ class WiFiAuditGUI(QMainWindow):
 
         self.scan_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.set_status("STOPPED", "#ffa500")
+        self.set_status("STOPPED", "#f59e0b")
 
     # ─── Table Management ───────────────────────────────────────────────────
 
@@ -1958,11 +1994,11 @@ class WiFiAuditGUI(QMainWindow):
         for i, ap in enumerate(self.aps):
             risk = ap.risk_level()
             risk_color = {
-                RiskLevel.CRITICAL: "#e94560",
-                RiskLevel.HIGH: "#ff6b35",
-                RiskLevel.MEDIUM: "#ffc107",
-                RiskLevel.LOW: "#28a745",
-                RiskLevel.INFO: "#17a2b8"
+                RiskLevel.CRITICAL: "#f43f5e",
+                RiskLevel.HIGH: "#f97316",
+                RiskLevel.MEDIUM: "#f59e0b",
+                RiskLevel.LOW: "#22c55e",
+                RiskLevel.INFO: "#38bdf8"
             }[risk]
 
             self.ap_table.setItem(i, 0, QTableWidgetItem(str(i + 1)))
@@ -2013,11 +2049,11 @@ class WiFiAuditGUI(QMainWindow):
 
         risk = ap.risk_level()
         risk_color = {
-            RiskLevel.CRITICAL: "#e94560",
-            RiskLevel.HIGH: "#ff6b35",
-            RiskLevel.MEDIUM: "#ffc107",
-            RiskLevel.LOW: "#28a745",
-            RiskLevel.INFO: "#17a2b8"
+            RiskLevel.CRITICAL: "#f43f5e",
+            RiskLevel.HIGH: "#f97316",
+            RiskLevel.MEDIUM: "#f59e0b",
+            RiskLevel.LOW: "#22c55e",
+            RiskLevel.INFO: "#38bdf8"
         }[risk]
         self.detail_labels["detail_risk"].setText(f'<span style="color: {risk_color}; font-weight: bold;">{risk.value}</span>')
         self.detail_labels["detail_risk"].setTextFormat(Qt.RichText)
@@ -2026,7 +2062,7 @@ class WiFiAuditGUI(QMainWindow):
         self.attack_auto_btn.setEnabled(True)
         self.attack_hs_btn.setEnabled(True)
         self.attack_pmkid_btn.setEnabled(True)
-        self.attack_wps_btn.setEnabled(ap.wps or True)
+        self.attack_wps_btn.setEnabled(ap.wps)
 
         # Update AI recommendation
         self._update_ai_recommendation(ap)
@@ -2052,11 +2088,11 @@ class WiFiAuditGUI(QMainWindow):
         # Color the recommendation
         prob_pct = int(prob * 100)
         if prob_pct >= 70:
-            prob_color = "#28a745"  # Green
+            prob_color = "#22c55e"  # Green
         elif prob_pct >= 40:
-            prob_color = "#ffc107"  # Yellow
+            prob_color = "#f59e0b"  # Amber
         else:
-            prob_color = "#e94560"  # Red
+            prob_color = "#f43f5e"  # Red
 
         self.prob_bar.setValue(prob_pct)
         self.prob_label.setText(f"{prob_pct}%")
@@ -2070,15 +2106,15 @@ class WiFiAuditGUI(QMainWindow):
         # Build recommendation display
         rec_text = f"""
         <div style="padding: 10px;">
-            <h3 style="color: #e94560; margin: 0;">🤖 AI Attack Recommendation</h3>
-            <hr style="border-color: #0f3460;">
+            <h3 style="color: #5eead4; margin: 0;">🤖 AI Attack Recommendation</h3>
+            <hr style="border-color: #2e3846;">
             <p><b>Target:</b> {ap.ssid} ({ap.bssid})</p>
             <p><b>Best Attack Vector:</b>
             <span style="color: {prob_color}; font-size: 16px; font-weight: bold;">{attack}</span></p>
             <p><b>Confidence:</b> <span style="color: {prob_color};">{prob_pct}%</span></p>
-            <hr style="border-color: #0f3460;">
+            <hr style="border-color: #2e3846;">
             <p><b>Reasoning:</b></p>
-            <pre style="color: #aaa; font-size: 11px; white-space: pre-wrap;">{reasoning}</pre>
+            <pre style="color: #aeb8c5; font-size: 11px; white-space: pre-wrap;">{reasoning}</pre>
         </div>
         """
         self.ai_recommendation.setText(rec_text)
@@ -2112,7 +2148,7 @@ class WiFiAuditGUI(QMainWindow):
         self.attack_wps_btn.setEnabled(False)
         self.scan_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
-        self.set_status(f"ATTACKING: {ap.ssid}", "#e94560")
+        self.set_status(f"ATTACKING: {ap.ssid}", "#f43f5e")
 
         # Switch to log tab
         self.tabs.setCurrentIndex(1)
@@ -2124,7 +2160,7 @@ class WiFiAuditGUI(QMainWindow):
             wordlist=self.wordlist_path
         )
         self.attack_worker.log_signal.connect(self.log)
-        self.attack_worker.progress.connect(lambda msg: self.set_status(msg, "#ffc107"))
+        self.attack_worker.progress.connect(lambda msg: self.set_status(msg, "#f59e0b"))
         self.attack_worker.handshake_captured.connect(self.on_handshake_captured)
         self.attack_worker.pmkid_captured.connect(self.on_pmkid_captured)
         self.attack_worker.password_found.connect(self.on_password_found)
@@ -2176,15 +2212,15 @@ class WiFiAuditGUI(QMainWindow):
         self.attack_auto_btn.setEnabled(True)
         self.attack_hs_btn.setEnabled(True)
         self.attack_pmkid_btn.setEnabled(True)
-        self.attack_wps_btn.setEnabled(True)
+        self.attack_wps_btn.setEnabled(bool(self.selected_ap and self.selected_ap.wps))
         self.scan_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
 
         if success:
-            self.set_status("ATTACK COMPLETE", "#28a745")
+            self.set_status("ATTACK COMPLETE", "#22c55e")
             self.log("Attack completed successfully.", "SUCCESS")
         else:
-            self.set_status("ATTACK FAILED", "#e94560")
+            self.set_status("ATTACK FAILED", "#f43f5e")
             self.log("Attack did not yield results.", "WARN")
 
         # Switch to results tab if we got something
@@ -2212,14 +2248,14 @@ class WiFiAuditGUI(QMainWindow):
         if not path:
             return
 
-        self.set_status("GENERATING REPORT...", "#6f42c1")
+        self.set_status("GENERATING REPORT...", "#2dd4bf")
         self.log("Generating professional PDF report...")
 
         try:
             result = PDFReportGenerator.generate(self.aps, path)
             if result:
                 self.log(f"✅ PDF Report generated: {path}", "SUCCESS")
-                self.set_status("REPORT READY", "#28a745")
+                self.set_status("REPORT READY", "#22c55e")
 
                 # Ask to open
                 reply = QMessageBox.question(self, "Report Generated",
@@ -2229,7 +2265,7 @@ class WiFiAuditGUI(QMainWindow):
                     QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         except Exception as e:
             self.log(f"Report generation failed: {str(e)}", "ERROR")
-            self.set_status("REPORT ERROR", "#e94560")
+            self.set_status("REPORT ERROR", "#f43f5e")
             QMessageBox.critical(self, "Report Error", str(e))
 
     def generate_html_report(self):
@@ -2431,7 +2467,7 @@ class WiFiAuditGUI(QMainWindow):
             f.write(html)
         
         self.log(f"✅ HTML Report generated: {path}", "SUCCESS")
-        self.set_status("HTML REPORT READY", "#28a745")
+        self.set_status("HTML REPORT READY", "#22c55e")
 
         reply = QMessageBox.question(self, "Report Generated",
             f"HTML report saved to:\n{path}\n\nOpen now?",
@@ -2468,7 +2504,7 @@ class WiFiAuditGUI(QMainWindow):
                 ])
 
         self.log(f"✅ CSV exported: {path}", "SUCCESS")
-        self.set_status("CSV EXPORTED", "#28a745")
+        self.set_status("CSV EXPORTED", "#22c55e")
         QMessageBox.information(self, "Exported", f"Results exported to:\n{path}")
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -2522,7 +2558,7 @@ class WiFiAuditGUI(QMainWindow):
             return
 
         self.log(f"🎯 Starting {attack_str} on {ap.ssid} ({ap.bssid})", "ATTACK")
-        self.set_status(f"ATTACKING {ap.ssid}...", "#e94560")
+        self.set_status(f"ATTACKING {ap.ssid}...", "#f43f5e")
         self.toggle_controls(enable=False)
 
         # Disable monitor mode if needed
@@ -2531,7 +2567,7 @@ class WiFiAuditGUI(QMainWindow):
         # Launch worker
         self.attack_worker = AttackWorker(attack_type, ap, self.interface_combo.currentText())
         self.attack_worker.log_signal.connect(self.log)
-        self.attack_worker.status_signal.connect(lambda s: self.set_status(s, "#e94560"))
+        self.attack_worker.status_signal.connect(lambda s: self.set_status(s, "#f43f5e"))
         self.attack_worker.progress_signal.connect(lambda v: self.progress_bar.setValue(v))
         self.attack_worker.password_found.connect(self._on_password_found)
         self.attack_worker.finished.connect(self._on_attack_finished)
@@ -2546,7 +2582,7 @@ class WiFiAuditGUI(QMainWindow):
                 break
 
         self.log(f"🔓 PASSWORD CRACKED: {ssid} → {password}", "SUCCESS")
-        self.set_status("PASSWORD FOUND!", "#28a745")
+        self.set_status("PASSWORD FOUND!", "#22c55e")
 
         # Update the table
         self.populate_table()
@@ -2562,7 +2598,7 @@ class WiFiAuditGUI(QMainWindow):
         self.progress_bar.setValue(0)
         current_status = self.status_label.text()
         if "FOUND" not in current_status and "ERROR" not in current_status:
-            self.set_status("ATTACK COMPLETE", "#ff6b35")
+            self.set_status("ATTACK COMPLETE", "#f59e0b")
         self.log("Attack sequence completed.", "INFO")
 
     def toggle_controls(self, enable=True):
@@ -2590,7 +2626,7 @@ class WiFiAuditGUI(QMainWindow):
 
         self.toggle_controls(enable=True)
         self.progress_bar.setValue(0)
-        self.set_status("STOPPED", "#ff6b35")
+        self.set_status("STOPPED", "#f59e0b")
 
     def closeEvent(self, event):
         """Clean up on application close."""
